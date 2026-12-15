@@ -25,6 +25,7 @@ Scaling design (see CHANGELOG.md):
 """
 
 import dataclasses
+import itertools
 import numbers
 import os
 import time
@@ -90,6 +91,8 @@ FUSE_LEVEL_1 = os.environ.get("TERRAZARR_FUSE_LEVEL_1", "1") != "0"
 """Reduce level 1 from the level-0 blocks in the same compute as the level-0 write."""
 
 MIN_BLOCKS_FROM_STORE = int(os.environ.get("TERRAZARR_MIN_BLOCKS_FROM_STORE", "16"))
+"""Below this many output shards, an overview is reduced from the in-memory parent blocks
+(one task per parent shard) rather than one task per output shard, to keep parallelism."""
 # Every level is written in windows of this many dask blocks (shards) per axis, one dask compute
 # each, so the graph held by the client and scheduler is bounded by the window and not by the
 # raster (about 40 KB per level-0 block task, 0.4 KB per overview task). Must be even so that a
@@ -99,12 +102,21 @@ WINDOW_SHARDS = int(os.environ.get("TERRAZARR_WINDOW_SHARDS", "32"))
 # block is kept whole in the dask block: one read, one transpose and one task write all slices,
 # instead of a dask rechunk that splits the block slice by slice.
 MAX_LEAD_PER_TASK = int(os.environ.get("TERRAZARR_MAX_LEAD_PER_TASK", "16"))
-# Level group attributes that record the windows written and the completion of the level (on
-# every level; the completion attribute keeps the name it had when only level 0 had windows).
+# An overview task checks that the parent shards it needs exist on the store before reading
+# them; a region no stored object covers is reduced from the fill value without a read. Above
+# this many objects per region (unsharded, small chunks) the region is read instead.
+SKIP_ABSENT_SHARDS = os.environ.get("TERRAZARR_SKIP_ABSENT_SHARDS", "1") != "0"
+MAX_ABSENT_CHECKS = int(os.environ.get("TERRAZARR_MAX_ABSENT_CHECKS", "16"))
+# Level group attribute that records, per variable, the windows written and the completion of the
+# level: {"variables": {var: {"window_shards": n, "windows": [[wy, wx], ...], "complete": bool}}}.
+# Stores written before variables had their own record hold one record for the whole group, the
+# completion in LEVEL_COMPLETE_ATTR (the name it had when only level 0 had windows); it is read
+# as the record of every array of the group and rewritten per variable on the next write.
 WINDOWS_DONE_ATTR = "terrazarr:windows_done"
 LEVEL_COMPLETE_ATTR = "terrazarr:level0_complete"
-"""Below this many output shards, an overview is reduced from the in-memory parent blocks
-(one task per parent shard) rather than one task per output shard, to keep parallelism."""
+# Group attribute that records the resampling method of a pyramid from the start of its first
+# run, before ``multiscales`` exists, so an interrupted run is not resumed with another method.
+RESAMPLING_ATTR = "terrazarr:resampling_method"
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +373,25 @@ def _open_array_cached(store: StoreLike, path: str, run_token: str) -> zarr.Arra
     return arr
 
 
+def _parent_shards_absent(arr: zarr.Array, store: StoreLike, path: str, index: tuple[slice, ...]) -> bool:
+    """
+    True if no stored object (shard, or chunk when unsharded) covers ``index`` of ``arr``: the
+    region then reads as the fill value. False when it cannot tell (more than
+    ``MAX_ABSENT_CHECKS`` objects, or a store error), so the region is read.
+    """
+    try:
+        grid = arr.metadata.chunk_grid.chunk_shape
+        ranges = [range(sl.start // g, (sl.stop - 1) // g + 1) for sl, g in zip(index, grid)]
+        if int(np.prod([len(r) for r in ranges])) > MAX_ABSENT_CHECKS:
+            return False
+        for coords in itertools.product(*ranges):
+            if sync(store.exists(_join_path(path, arr.metadata.encode_chunk_key(coords)))):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _read_reduce_block(
     block_id: tuple[int, ...] | None = None,
     *,
@@ -379,9 +410,11 @@ def _read_reduce_block(
     """
     One overview shard from its parent shards, read from the store one at a time.
 
-    Task memory is one parent shard plus the output block, whatever the level size, and a
-    parent shard that holds no valid pixel costs one GET and a scan. A non-spatial dim
-    contributes ``lead_blocks`` slices to the block (one when not given).
+    Task memory is one parent shard plus the output block, whatever the level size. A parent
+    shard that is not on the store (a sparse raster: ocean, empty land) costs one existence
+    check: its part of the output is the reduction of the fill value, without reading or
+    scanning a block of fill. A parent shard that holds no valid pixel costs one GET and a scan.
+    A non-spatial dim contributes ``lead_blocks`` slices to the block (one when not given).
     """
     assert block_id is not None
     arr = _open_array_cached(store, path, run_token)
@@ -395,17 +428,24 @@ def _read_reduce_block(
         slice(int(i) * b, min((int(i) + 1) * b, n))
         for i, b, n in zip(block_id[:nlead], lead_blocks, level_shape[:nlead])
     )
-    out = np.empty(tuple(sl.stop - sl.start for sl in lead_index) + (th, tw), dtype=out_dtype)
+    lead_shape = tuple(sl.stop - sl.start for sl in lead_index)
+    out = np.empty(lead_shape + (th, tw), dtype=out_dtype)
     step_y, step_x = max(1, shard_size // fy), max(1, shard_size // fx)
+    absent_value = None  # reduction of fy × fx fill values, one per lead slice
     for qy in range(0, th, step_y):
         oh = min(step_y, th - qy)
         for qx in range(0, tw, step_x):
             ow = min(step_x, tw - qx)
             py0, px0 = (y0 + qy) * fy, (x0 + qx) * fx
-            sub = arr[lead_index + (slice(py0, py0 + oh * fy), slice(px0, px0 + ow * fx))]
-            out[(slice(None),) * nlead + (slice(qy, qy + oh), slice(qx, qx + ow))] = utils.reduce_block(
-                sub, fy, fx, method, nodata_value, out_dtype
-            )
+            index = lead_index + (slice(py0, py0 + oh * fy), slice(px0, px0 + ow * fx))
+            target = (slice(None),) * nlead + (slice(qy, qy + oh), slice(qx, qx + ow))
+            if SKIP_ABSENT_SHARDS and _parent_shards_absent(arr, store, path, index):
+                if absent_value is None:
+                    fill = np.full(lead_shape + (fy, fx), arr.fill_value, dtype=arr.dtype)
+                    absent_value = utils.reduce_block(fill, fy, fx, method, nodata_value, out_dtype)
+                out[target] = absent_value
+                continue
+            out[target] = utils.reduce_block(arr[index], fy, fx, method, nodata_value, out_dtype)
     return out
 
 
@@ -567,29 +607,151 @@ def _layout_matches(
     return True
 
 
-def _read_window_marker(store: StoreLike, group_path: str) -> tuple[set[tuple[int, int]], bool, int | None]:
-    """Windows already written to the level-0 group, its completion flag and the window size used."""
+def _level_markers(attrs: Mapping[str, Any], group: zarr.Group | None = None) -> dict[str, dict[str, Any]]:
+    """
+    Per-variable window records of a level group, from its attributes. A record of the format
+    without variables (one for the group) stands for every y/x array of ``group``.
+    """
+    rec = attrs.get(WINDOWS_DONE_ATTR) or {}
+    if isinstance(rec.get("variables"), dict):
+        return {str(v): dict(e) for v, e in rec["variables"].items()}
+    if not rec and LEVEL_COMPLETE_ATTR not in attrs:
+        return {}
+    legacy = {
+        "window_shards": rec.get("window_shards"),
+        "windows": rec.get("windows", []),
+        "complete": bool(attrs.get(LEVEL_COMPLETE_ATTR, False)),
+    }
+    names = []
+    if group is not None:
+        names = [
+            name for name, arr in group.arrays()
+            if {"y", "x"} <= set(arr.metadata.dimension_names or ())
+        ]
+    return {name: dict(legacy) for name in names}
+
+
+def _read_window_marker(
+    store: StoreLike,
+    group_path: str,
+    variables: Iterable[Hashable] | None = None,
+    require_all: bool = False,
+) -> tuple[set[tuple[int, int]], bool, int | None]:
+    """
+    Windows done, completion and window size recorded at a level group for ``variables``
+    (default: every variable recorded). Windows: those done for every variable; complete: every
+    variable complete; size: their window size, -1 when they differ. A variable without a record
+    is left out (an overview level written before windows existed), unless ``require_all``
+    (level 0, whose arrays always have one): then the level reads as never written.
+    """
     try:
-        attrs = zarr.open_group(store, path=_group_or_none(group_path), mode="r", use_consolidated=False).attrs
-        done = {tuple(w) for w in attrs.get(WINDOWS_DONE_ATTR, {}).get("windows", [])}
-        size = attrs.get(WINDOWS_DONE_ATTR, {}).get("window_shards")
-        return done, bool(attrs.get(LEVEL_COMPLETE_ATTR, False)), size
+        g = zarr.open_group(store, path=_group_or_none(group_path), mode="r", use_consolidated=False)
+        markers = _level_markers(g.attrs.asdict(), g)
     except Exception:
         return set(), False, None
+    names = list(markers) if variables is None else [str(v) for v in variables]
+    entries = [markers[n] for n in names if n in markers]
+    if not entries or (require_all and len(entries) < len(names)):
+        return set(), False, None
+    done = set.intersection(*({tuple(w) for w in e.get("windows", [])} for e in entries))
+    sizes = {e.get("window_shards") for e in entries}
+    size = sizes.pop() if len(sizes) == 1 else -1
+    return done, all(e.get("complete", False) for e in entries), size
 
 
-def _window_marker(done: set[tuple[int, int]], window_shards: int, complete: bool) -> dict[str, Any]:
-    return {
-        WINDOWS_DONE_ATTR: {"window_shards": window_shards, "windows": sorted(list(w) for w in done)},
-        LEVEL_COMPLETE_ATTR: complete,
-    }
+def _update_window_markers(
+    store: StoreLike,
+    group_path: str,
+    variables: Iterable[Hashable],
+    entry: Mapping[str, Any] | None,
+) -> None:
+    """
+    Set the window record of ``variables`` at a level group to ``entry``, or remove it with
+    None, keeping the other variables' records (a record without variables is split first).
+    """
+    g = zarr.open_group(store, path=_group_or_none(group_path), mode="r+", use_consolidated=False)
+    attrs = g.attrs.asdict()
+    markers = _level_markers(attrs, g)
+    for v in variables:
+        if entry is None:
+            markers.pop(str(v), None)
+        else:
+            markers[str(v)] = dict(entry)
+    attrs.pop(LEVEL_COMPLETE_ATTR, None)
+    attrs[WINDOWS_DONE_ATTR] = {"variables": markers}
+    g.attrs.put(attrs)
 
 
 def _write_window_marker(
-    store: StoreLike, group_path: str, done: set[tuple[int, int]], window_shards: int, complete: bool
+    store: StoreLike,
+    group_path: str,
+    variables: Iterable[Hashable],
+    done: set[tuple[int, int]],
+    window_shards: int,
+    complete: bool,
 ) -> None:
-    g = zarr.open_group(store, path=_group_or_none(group_path), mode="r+", use_consolidated=False)
-    g.attrs.update(_window_marker(done, window_shards, complete))
+    _update_window_markers(
+        store, group_path, variables,
+        {"window_shards": window_shards, "windows": sorted(list(w) for w in done), "complete": complete},
+    )
+
+
+KEPT_ATTR_PREFIXES = ("terrazarr:", "proj:", "spatial:", "zarr_conventions")
+
+
+class _keep_terrazarr_attrs:
+    """
+    Keep the ``terrazarr:`` attributes and the proj and spatial conventions of a group across an
+    xarray write, which replaces the attributes of the group it writes to (and would drop the
+    other variables' records and the georeferencing of the level).
+    """
+
+    def __init__(self, store: StoreLike, group_path: str):
+        self.store, self.path, self.saved = store, group_path, {}
+
+    def __enter__(self) -> None:
+        if _node_exists(self.store, self.path):
+            attrs = zarr.open_group(self.store, path=_group_or_none(self.path), mode="r", use_consolidated=False).attrs
+            self.saved = {k: v for k, v in attrs.asdict().items() if k.startswith(KEPT_ATTR_PREFIXES)}
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.saved and _node_exists(self.store, self.path):
+            g = zarr.open_group(self.store, path=_group_or_none(self.path), mode="r+", use_consolidated=False)
+            g.attrs.put({**g.attrs.asdict(), **self.saved})
+
+
+def _stored_resampling_methods(store: StoreLike, group_path: str) -> set[str]:
+    """Resampling methods a pyramid group on the store records: terrazarr's and multiscales'."""
+    if not _node_exists(store, group_path):
+        return set()
+    attrs = zarr.open_group(
+        store, path=_group_or_none(group_path), mode="r", zarr_format=3, use_consolidated=False
+    ).attrs.asdict()
+    found = {attrs.get(RESAMPLING_ATTR)}
+    multiscales = attrs.get("multiscales")
+    if isinstance(multiscales, dict):
+        found.add(multiscales.get("resampling_method"))
+        found.update(e.get("resampling_method") for e in multiscales.get("layout") or [] if isinstance(e, dict))
+    return {m for m in found if m is not None}
+
+
+def _check_resampling_method(store: StoreLike, group_path: str, method: str) -> None:
+    """
+    Raise if the pyramid already on the store at ``group_path`` was resampled with another
+    method: the multiscales convention has one method per pyramid, so every level and every
+    variable of a group share it.
+    """
+    other = _stored_resampling_methods(store, group_path) - {method}
+    if other:
+        raise ValueError(
+            f"group {'/' + group_path} on the store was resampled with {sorted(other)}, not {method!r}: "
+            "every level and variable of a pyramid shares one resampling method. Use the same "
+            "method, or write to a new output or group."
+        )
+
+
+def _record_resampling_method(store: StoreLike, group_path: str, method: str) -> None:
+    zarr.open_group(store, path=_group_or_none(group_path), mode="a", zarr_format=3).attrs[RESAMPLING_ATTR] = method
 
 
 def _compute_windows(
@@ -601,11 +763,12 @@ def _compute_windows(
     window_shards: int,
     max_retries: int,
     window_graph: Callable[[slice, slice], list[Any]],
+    variables: Sequence[Hashable] = (),
 ) -> None:
     """
     Compute the windows not in ``done``, one dask compute of ``window_graph(ys, xs)`` each,
     retried up to ``max_retries`` times. Each finished window is added to ``done`` and to the
-    marker attributes of the level group, the completion flag with the last one.
+    window record of ``variables`` at the level group, the completion flag with the last one.
     """
     todo = [w for w in windows if w[0] not in done]
     print(f"  Writing {label} in {len(windows)} windows of {window_shards}² blocks ({len(todo)} to do, {len(done)} done)")
@@ -622,7 +785,7 @@ def _compute_windows(
                 else:
                     raise RuntimeError(f"window {key} failed after {max_retries} attempts: {e}") from e
         done.add(key)
-        _write_window_marker(store, group_path, done, window_shards, complete=len(done) == len(windows))
+        _write_window_marker(store, group_path, variables, done, window_shards, complete=len(done) == len(windows))
         if n % 10 == 0 or n == len(todo):
             print(f"    window {n}/{len(todo)} done")
 
@@ -683,6 +846,7 @@ def to_geozarr(
     output: str,
     *,
     groups: Iterable[str] | None = None,
+    variables: str | Iterable[str] | None = None,
     chunk_size: Sizes | None = None,
     shard_size: Sizes | None = None,
     sharding: bool = True,
@@ -717,6 +881,11 @@ def to_geozarr(
     groups : iterable of str, optional
         For a DataTree, the groups to write as pyramids; default the root when it holds data
         variables, otherwise every group that does.
+    variables : str or iterable of str, optional
+        Data variables to write, at level 0 and at every overview level; default every one.
+        The other variables of a group already on the store, and their records, are kept, so a
+        pyramid can be built one variable at a time (all with the same resampling method). A
+        group that holds none of them is left untouched; a name no group holds is an error.
     chunk_size : int or mapping of str to int, optional
         Zarr chunk, in elements: an int sets y and x, a mapping sets any dim, e.g.
         ``{"y": 512, "x": 512, "band": 4}`` for chunks of ``(4, 512, 512)``. y and x are equal
@@ -793,6 +962,13 @@ def to_geozarr(
 
     # Get the measurements datasets prepared for GeoZarr compliance
     geozarr_groups = setup_datatree_metadata_geozarr_spec_compliant(dt, groups)
+    skip_groups: set[str] = set()
+    if variables is not None:
+        geozarr_groups, skip_groups = _select_variables(geozarr_groups, variables)
+
+    # Before anything is written: a pyramid already on the store keeps its resampling method.
+    for group_name in geozarr_groups:
+        _check_resampling_method(store, _group_path(group_name), method)
 
     # Create the GeoZarr compliant store through iterative processing
     dt_geozarr = iterative_copy(
@@ -811,6 +987,7 @@ def to_geozarr(
         window_shards=window_shards,
         resume=resume,
         dim_sizes=dim_sizes,
+        skip_groups=skip_groups,
     )
 
     # Consolidate metadata at the root level AFTER all groups are written
@@ -819,6 +996,38 @@ def to_geozarr(
     print("✅ Root level metadata consolidation completed")
 
     return dt_geozarr
+
+
+def _select_variables(
+    geozarr_groups: Mapping[str, xr.Dataset], variables: str | Iterable[str]
+) -> tuple[dict[str, xr.Dataset], set[str]]:
+    """
+    The groups restricted to ``variables`` (with their grid mapping and the coordinates they
+    use), and the groups that hold none of them.
+    """
+    wanted = [variables] if isinstance(variables, str) else list(variables)
+    if not wanted:
+        raise ValueError("variables is empty: name at least one data variable, or None for all")
+    selected: dict[str, xr.Dataset] = {}
+    skipped: set[str] = set()
+    found: set[Hashable] = set()
+    for key, ds in geozarr_groups.items():
+        keep = [v for v in ds.data_vars if v in wanted]
+        if not keep:
+            skipped.add(key)
+            continue
+        found.update(keep)
+        drop = [v for v in ds.data_vars if v not in keep and not utils.is_grid_mapping_variable(ds, str(v))]
+        ds = ds.drop_vars(drop)
+        used = {d for v in keep for d in ds[v].dims}
+        ds = ds.drop_vars([c for c in ds.coords if not set(ds[c].dims) <= used])
+        selected[key] = ds
+    missing = [v for v in wanted if v not in found]
+    if missing:
+        available = sorted({str(v) for ds in geozarr_groups.values() for v in ds.data_vars})
+        raise ValueError(f"variables {missing} are not in the input; it has {available}")
+    print(f"Writing variables {wanted}")
+    return selected, skipped
 
 
 def setup_datatree_metadata_geozarr_spec_compliant(
@@ -900,6 +1109,7 @@ def iterative_copy(
     window_shards: int | None = None,
     resume: bool = False,
     dim_sizes: DimSizes | None = None,
+    skip_groups: Iterable[str] = (),
 ) -> xr.DataTree:
     """
     Iteratively copy groups from original DataTree to GeoZarr DataTree.
@@ -919,6 +1129,8 @@ def iterative_copy(
         See :func:`to_geozarr`
     dim_sizes : mapping, optional
         ``(chunk, shard)`` of each non-spatial dim, from ``chunk_size`` and ``shard_size``
+    skip_groups : iterable of str, optional
+        Groups left untouched: pyramids without any of the variables selected
 
     Returns
     -------
@@ -958,6 +1170,8 @@ def iterative_copy(
             continue
 
         current_group_path = "/" + relative_path
+        if current_group_path in skip_groups:
+            continue
         print(f"Processing group '{current_group_path}' in iterative copy")
 
         if current_group_path in geozarr_groups:
@@ -1126,6 +1340,10 @@ def write_geozarr_group(
 
     geometry = _pyramid_geometry(ds, group_name, min_dimension, chunk_size)
 
+    # Recorded before the first write, so an interrupted run is resumed with the same method.
+    _check_resampling_method(store, group_path, method)
+    _record_resampling_method(store, group_path, method)
+
     # Write native data in the group 0 (overview level 0)
     level0_path = _join_path(group_path, 0)
     existing_native_dataset = _load_existing_dataset(store, level0_path, shard_size, dim_sizes)
@@ -1137,7 +1355,9 @@ def write_geozarr_group(
     )
     if resume:
         # A level is reused only when its marker says it is complete.
-        use_existing = level0_valid and _read_window_marker(store, level0_path)[1]
+        use_existing = level0_valid and _read_window_marker(
+            store, level0_path, _data_vars_to_check, require_all=True
+        )[1]
     else:
         # A valid level 0 is used as it is: no marker, no completeness check.
         use_existing = level0_valid and all(
@@ -1493,7 +1713,7 @@ def create_geozarr_compliant_multiscales(
                 data_vars,
             )
         )
-        done, complete, done_size = _read_window_marker(store, level_path)
+        done, complete, done_size = _read_window_marker(store, level_path, data_vars)
         if present and (complete or done_size is None):
             print(
                 f"Overview level {level} already exists and is complete, "
@@ -1894,6 +2114,47 @@ def create_overview_dataset_all_vars(
     return overview_ds
 
 
+def _level_grid_matches(store: StoreLike, level_path: str, ds: xr.Dataset) -> bool:
+    """True if the level group on the store has the dimension coordinates of ``ds``, same sizes."""
+    try:
+        for d in ds.dims:
+            if d not in ds.coords:
+                continue
+            if not _node_exists(store, _join_path(level_path, str(d))):
+                return d not in SPATIAL_DIMS
+            arr = zarr.open_array(store, path=_join_path(level_path, str(d)), mode="r", zarr_format=3)
+            if tuple(arr.shape) != (ds.sizes[d],):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _create_level_arrays(
+    store: StoreLike,
+    level_path: str,
+    ds: xr.Dataset,
+    variables: Sequence[Hashable],
+    encoding: Mapping[Hashable, Any],
+    align_chunks: bool,
+) -> None:
+    """
+    Create the arrays of ``variables`` at a level group (metadata and coordinates, no chunks)
+    and keep the other variables of the group and their window records: the arrays of
+    ``variables`` are deleted and added again. A group on another grid (or none) is created
+    from scratch.
+    """
+    meta = _metadata_only(ds)
+    kw = dict(group=level_path, consolidated=False, zarr_format=3, align_chunks=align_chunks, compute=False)
+    if not _level_grid_matches(store, level_path, ds):
+        meta.to_zarr(store, mode="w", encoding=dict(encoding), **kw)
+        return
+    for v in variables:
+        _delete_prefix(store, _join_path(level_path, str(v)))
+    with _keep_terrazarr_attrs(store, level_path):
+        meta.to_zarr(store, mode="a", encoding={v: encoding[v] for v in variables if v in encoding}, **kw)
+
+
 def _write_level0_windows(
     ds: xr.Dataset,
     store: StoreLike,
@@ -1935,16 +2196,15 @@ def _write_level0_windows(
             if done:
                 print("  Level-1 arrays of the interrupted run are incomplete: rewriting every window")
                 done.clear()
-            _metadata_only(fused_ds).to_zarr(
-                store,
-                group=fused_path,
-                mode="w",
-                consolidated=False,
-                zarr_format=3,
-                encoding=fused_enc,
+            # Level 1 of these variables is complete with level 0, so it has no record of its own.
+            if _node_exists(store, fused_path):
+                _update_window_markers(store, fused_path, variables, None)
+            _create_level_arrays(
+                store, fused_path, fused_ds, variables, fused_enc,
                 align_chunks=not any((e or {}).get("shards") for e in fused_enc.values()),
-                compute=False,
             )
+            if _node_exists(store, fused_path):
+                _update_window_markers(store, fused_path, variables, None)
         l1_arrays = {v: zarr.open_array(store, path=_join_path(fused_path, str(v)), mode="r+", zarr_format=3) for v in variables}
         first = ds[variables[0]].data
         fy, fx = first.shape[-2] // l1_h, first.shape[-1] // l1_w
@@ -1972,7 +2232,7 @@ def _write_level0_windows(
 
     first = ds[variables[0]].data
     windows = _block_windows(first.chunks[-2], first.chunks[-1], window_shards)
-    _compute_windows(store, group_path, "level 0", windows, done, window_shards, max_retries, _window_graph)
+    _compute_windows(store, group_path, "level 0", windows, done, window_shards, max_retries, _window_graph, variables)
 
 
 def _write_overview_windows(
@@ -1994,16 +2254,11 @@ def _write_overview_windows(
     interrupted run, whose arrays are kept.
     """
     if not done:
-        _metadata_only(overview_ds).assign_attrs(_window_marker(set(), window_shards, complete=False)).to_zarr(
-            store,
-            group=level_path,
-            mode="w",
-            consolidated=False,
-            zarr_format=3,
-            encoding=encoding,
-            align_chunks=not enable_sharding,
-            compute=False,
-        )
+        # The record first, so an interruption never leaves new arrays under an old "complete".
+        if _node_exists(store, level_path):
+            _write_window_marker(store, level_path, data_vars, set(), window_shards, complete=False)
+        _create_level_arrays(store, level_path, overview_ds, data_vars, encoding, align_chunks=not enable_sharding)
+        _write_window_marker(store, level_path, data_vars, set(), window_shards, complete=False)
     arrays = {v: zarr.open_array(store, path=_join_path(level_path, str(v)), mode="r+", zarr_format=3) for v in data_vars}
 
     def _window_graph(ys: slice, xs: slice) -> list[Any]:
@@ -2015,7 +2270,9 @@ def _write_overview_windows(
 
     first = overview_ds[data_vars[0]].data
     windows = _block_windows(first.chunks[-2], first.chunks[-1], window_shards)
-    _compute_windows(store, level_path, f"level {level_path}", windows, done, window_shards, max_retries, _window_graph)
+    _compute_windows(
+        store, level_path, f"level {level_path}", windows, done, window_shards, max_retries, _window_graph, data_vars
+    )
 
 
 def write_dataset_band_by_band_with_validation(
@@ -2095,31 +2352,42 @@ def write_dataset_band_by_band_with_validation(
     if window_shards < 2 or window_shards % 2:
         raise ValueError(f"window_shards must be even and >= 2, got {window_shards}")
 
-    done, complete, done_size = _read_window_marker(store, group_path)
-    resume = resume and bool(done) and not complete and done_size == window_shards and not force_overwrite
-    if not resume:
-        done = set()
+    # Every variable has its own window record: a variable is skipped when complete, resumed
+    # from its windows when an interrupted run left it incomplete, written otherwise.
+    var_done: dict[Hashable, set[tuple[int, int]]] = {}
     resumed_vars: list[Hashable] = []   # arrays kept from the interrupted run: metadata exists
 
     for var in data_vars:
+        done_v, complete_v, size_v = _read_window_marker(store, group_path, [var], require_all=True)
         if not force_overwrite and store_exists:
             if utils.validate_existing_band_data(existing_dataset, var, ds) and _layout_matches(
                 store, group_path, encoding, [var]
             ):
-                if complete:
+                if complete_v:
                     ds[var] = existing_dataset[var]  # type: ignore[index]
                     print(f"  ✅ Band {var} already exists and is valid, skipping")
                     skipped_vars.append(var)
                     continue
-                if resume:
-                    print(f"  ⏩ Band {var} exists, level 0 incomplete: resuming from {len(done)} windows done")
+                if resume and done_v and size_v == window_shards:
                     to_write.append(var)
                     resumed_vars.append(var)
+                    var_done[var] = done_v
                     continue
             if var in existing_dataset:  # type: ignore[operator]
                 print(f"    🧹 Removing invalid existing variable {var}...")
                 _delete_prefix(store, _join_path(group_path, str(var)))
         to_write.append(var)
+
+    # The variables are written together, window by window: the windows done are those done for
+    # all of them, none when one of them starts from scratch (the others are then rewritten).
+    done: set[tuple[int, int]] = set()
+    if to_write and len(resumed_vars) == len(to_write):
+        done = set.intersection(*(var_done[v] for v in to_write))
+    for var in resumed_vars:
+        print(f"  ⏩ Band {var} exists, level 0 incomplete: resuming from {len(done)} windows done")
+    if to_write and not done and _node_exists(store, group_path):
+        # The record first, so an interruption never leaves new arrays under an old "complete".
+        _write_window_marker(store, group_path, to_write, set(), window_shards, complete=False)
 
     coords_on_store = existing_dataset is not None and "x" in existing_dataset.coords
 
@@ -2145,16 +2413,17 @@ def write_dataset_band_by_band_with_validation(
         _pin_grid_mapping(single_var_ds)
         if not compute:
             single_var_ds = _metadata_only(single_var_ds)
-        return single_var_ds.to_zarr(
-            store,
-            group=_group_or_none(group_path),
-            mode="a",
-            consolidated=False,
-            zarr_format=3,
-            encoding=var_encoding,
-            align_chunks=var_enc.get("shards") is None,
-            compute=compute,
-        )
+        with _keep_terrazarr_attrs(store, group_path):
+            return single_var_ds.to_zarr(
+                store,
+                group=_group_or_none(group_path),
+                mode="a",
+                consolidated=False,
+                zarr_format=3,
+                encoding=var_encoding,
+                align_chunks=var_enc.get("shards") is None,
+                compute=compute,
+            )
 
     written: list[Hashable] = []
     if to_write:
@@ -2169,6 +2438,8 @@ def write_dataset_band_by_band_with_validation(
                 _write_var(var, compute=(var in eager_vars), with_coords=(i == 0 and not coords_on_store))
                 coords_on_store = True
             written.extend(eager_vars)
+            if eager_vars:
+                _write_window_marker(store, group_path, eager_vars, set(), window_shards, complete=True)
             if lazy_vars:
                 _write_level0_windows(
                     ds, store, group_path, lazy_vars, fused_level, window_shards, max_retries, done

@@ -23,10 +23,11 @@ terrazarr --input IN --output OUT [options]
 
 | option | default | meaning |
 |---|---|---|
+| `--variables` | all | data variables to write, `a` or `a,b`, at level 0 and every overview level; the other variables already in the output and their records are kept, so a pyramid is built one variable at a time (all with one `--method`) |
 | `--chunk-size` | the input's chunk, else 256 on y/x and 1 on another dim | zarr chunk, `N` for y and x or per dim as `y=512,x=512,band=4` (y equal to x); the y/x chunk is the tile a client fetches |
 | `--shard-size` | the input's shard, else 4096 on y/x and the chunk on another dim | zarr shard with `--sharding`, and the dask block in every case, keyed like `--chunk-size`; a multiple of the chunk on each dim |
 | `--sharding` | off | write sharded arrays, one object per shard |
-| `--method` | `mean` | `mean`, `sum`, `min`, `max`, `median` or `nearest`; `sum` adds the valid pixels, keeps the source dtype (integers saturate) and is nodata only where no pixel is valid |
+| `--method` | `mean` | `mean`, `sum`, `min`, `max`, `median` or `nearest`; `sum` adds the valid pixels, keeps the source dtype (integers saturate) and is nodata only where no pixel is valid. One method per pyramid: a store whose group was resampled with another method is rejected before anything is written |
 | `--nodata` | none | numeric nodata, excluded from the reduction; NaN is always nodata |
 | `--compressor`, `--clevel` | `zstd`, 3 | Blosc codec and level for every level's data; `none` for uncompressed |
 | `--workers`, `--threads-per-worker`, `--memory-limit` | 8, 1, `auto` | the dask cluster; several single-threaded processes beat one multi-threaded one, since zarr assembles chunks on one event loop per process |
@@ -37,7 +38,8 @@ The input is a zarr store, local or `s3://`, with `y` and `x` dimensions and a C
 credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for S3-compatible
 stores, `AWS_ENDPOINT_URL`. Environment variables `TERRAZARR_WINDOW_SHARDS`,
 `TERRAZARR_FUSE_LEVEL_1` (`0` disables the fused level 1) and
-`TERRAZARR_MIN_BLOCKS_FROM_STORE` set the defaults of the corresponding knobs.
+`TERRAZARR_MIN_BLOCKS_FROM_STORE` set the defaults of the corresponding knobs; `TERRAZARR_SKIP_ABSENT_SHARDS=0`
+makes an overview read every parent shard instead of skipping those absent from the store.
 
 ## Output layout and conventions
 
@@ -86,9 +88,13 @@ centre of each block.
 Every level is written in windows of `window_shards`² shards, one dask compute each, so the
 graph held by the main process is bounded by the window whatever the size of the raster. Level
 1 is reduced from the level-0 blocks inside the level-0 windows; every further level reads its
-parent shards from the store. Each level group records every window done in the attribute
-`terrazarr:windows_done` and sets `terrazarr:level0_complete` (the name it had when only level 0
-had windows) at the end.
+parent shards from the store. Each level group records, per variable, every window done and the completion of the level in
+the attribute `terrazarr:windows_done`:
+`{"variables": {"a": {"window_shards": 32, "windows": [[0, 0], ...], "complete": true}}}`.
+Level 1, reduced inside the level-0 windows, is complete with level 0 and has no record of its
+own. A store written before the records were per variable holds one record for the group (the
+windows in `terrazarr:windows_done`, the completion in `terrazarr:level0_complete`); it stands for
+every array of the group and is split per variable on the next write.
 
 Running `to_geozarr(..., resume=True)` (`--resume`) again on an interrupted store finishes the
 missing windows of the interrupted level and does not rewrite the rest; a complete store is left

@@ -640,3 +640,189 @@ def test_tile_matrix_set_tile_is_the_chunk(tmp_path, dask_client):
         assert (tm["matrixWidth"], tm["matrixHeight"]) == (lim["maxTileCol"] + 1, lim["maxTileRow"] + 1), \
             f"level {tm['id']}: the matrix agrees with its limits"
     assert attrs["tile_matrix_set"]["tileMatrices"][0]["matrixWidth"] == 6, "384 px in 64 px tiles"
+
+
+def test_another_resampling_method_is_rejected(tmp_path, dask_client):
+    inp = make_input(tmp_path / "rs.zarr", shape=(512, 512), input_chunk=256)
+    out = str(tmp_path / "rs_out.zarr")
+    _run(inp, out, shard_size=256, chunk_size=64, method="mean")
+    attrs = zarr.open_group(get_zarr_store(out), mode="r").attrs
+    assert attrs[geozarr.RESAMPLING_ATTR] == attrs["multiscales"]["resampling_method"] == "mean"
+    before = sorted(os.path.join(r, f) for r, _, fs in os.walk(out) for f in fs)
+    with pytest.raises(ValueError, match="resampled with \\['mean'\\], not 'max'"):
+        _run(inp, out, shard_size=256, chunk_size=64, method="max")
+    assert sorted(os.path.join(r, f) for r, _, fs in os.walk(out) for f in fs) == before, "nothing is written"
+    _run(inp, out, shard_size=256, chunk_size=64, method="mean")  # the same method is accepted
+
+
+def test_an_interrupted_run_keeps_its_resampling_method(tmp_path, dask_client):
+    # An interrupted run has the terrazarr attribute but no multiscales yet.
+    inp = make_input(tmp_path / "rs.zarr", shape=(512, 512), input_chunk=256)
+    out = str(tmp_path / "rs_out.zarr")
+    zarr.open_group(get_zarr_store(out), mode="a", zarr_format=3).attrs[geozarr.RESAMPLING_ATTR] = "median"
+    with pytest.raises(ValueError, match="not 'sum'"):
+        _run(inp, out, shard_size=256, chunk_size=64, method="sum", resume=True)
+
+
+def _two_vars(n=512, shard=128):
+    """Dataset of two variables on one grid: ``a`` (y, x) uint8 and ``b`` (time, y, x) float32."""
+    rng = np.random.default_rng(1)
+    y, x = np.linspace(60, -60, n), np.linspace(-90, 90, n)
+    ds = xr.Dataset(
+        {
+            "a": (("y", "x"), rng.integers(1, 9, (n, n)).astype("uint8")),
+            "b": (("time", "y", "x"), rng.random((2, n, n)).astype("float32")),
+        },
+        coords={"time": np.array(["2020-01-01", "2021-01-01"], dtype="datetime64[ns]"), "y": y, "x": x},
+    ).rio.write_crs("EPSG:4326")
+    return ds.chunk({"time": 1, "y": shard, "x": shard})
+
+
+VKW = dict(chunk_size=64, shard_size=128, method="max", window_shards=2, max_retries=1)
+
+
+def _files(out, var):
+    return {os.path.join(r, f): os.stat(os.path.join(r, f)).st_mtime_ns
+            for r, _, fs in os.walk(out) for f in fs if f"{os.sep}{var}{os.sep}" in os.path.join(r, "")}
+
+
+def test_variables_are_written_one_at_a_time_into_one_pyramid(tmp_path, dask_client):
+    ds = _two_vars()
+    ref = str(tmp_path / "ref.zarr")
+    geozarr.to_geozarr(ds, ref, **VKW)
+    out = str(tmp_path / "out.zarr")
+    geozarr.to_geozarr(ds, out, variables="a", **VKW)
+    nlevels = len(zarr.open_group(get_zarr_store(out), mode="r").attrs["multiscales"]["layout"])
+    assert nlevels > 2
+    for lv in range(nlevels):
+        assert list(_open_level(out, lv).data_vars) == ["a"], f"level {lv}"
+    a_files = _files(out, "a")
+    assert a_files
+    time.sleep(0.05)
+    geozarr.to_geozarr(ds, out, variables=["b"], **VKW)
+    assert _files(out, "a") == a_files, "writing b rewrote a"
+    store = get_zarr_store(out)
+    for lv in range(nlevels):
+        got, want = _open_level(out, lv), _open_level(ref, lv)
+        assert sorted(got.data_vars) == ["a", "b"], f"level {lv}"
+        for v in ("a", "b"):
+            np.testing.assert_array_equal(got[v].values, want[v].values, err_msg=f"level {lv} {v}")
+        done, complete, _ = geozarr._read_window_marker(store, str(lv), ["a", "b"])
+        assert complete or lv == 1, f"level {lv} incomplete"   # level 1 is complete with level 0
+    _, complete, _ = geozarr._read_window_marker(store, "0", ["a", "b"], require_all=True)
+    assert complete
+    # a third run of a is a no-op: its level 0 and overviews are complete
+    time.sleep(0.05)
+    geozarr.to_geozarr(ds, out, variables="a", resume=True, **VKW)
+    assert _files(out, "a") == a_files
+
+
+def test_an_interrupted_variable_resumes_without_touching_the_others(tmp_path, dask_client, monkeypatch):
+    ds = _two_vars()
+    out = str(tmp_path / "out.zarr")
+    geozarr.to_geozarr(ds, out, variables="a", **VKW)
+    a_files = _files(out, "a")
+    orig = geozarr._compute_windows
+    calls = {"n": 0}
+
+    def fail_on_level_3(store, group_path, label, *args, **kw):
+        if group_path == "3":
+            raise RuntimeError("interrupted at level 3")
+        calls["n"] += 1
+        return orig(store, group_path, label, *args, **kw)
+
+    monkeypatch.setattr(geozarr, "_compute_windows", fail_on_level_3)
+    with pytest.raises(RuntimeError, match="interrupted at level 3"):
+        geozarr.to_geozarr(ds, out, variables="b", **VKW)
+    store = get_zarr_store(out)
+    assert geozarr._read_window_marker(store, "3", ["a"])[1], "a's record at level 3 was lost"
+    assert not geozarr._read_window_marker(store, "3", ["b"])[1]
+    root = zarr.open_group(store, mode="r", use_consolidated=False)
+    for lv in ("0", "1", "2"):
+        assert "b" in root[lv] and root[lv].attrs.get("spatial:shape"), (
+            f"adding b to level {lv} dropped its proj and spatial attributes"
+        )
+    monkeypatch.setattr(geozarr, "_compute_windows", orig)
+    time.sleep(0.05)
+    geozarr.to_geozarr(ds, out, variables="b", resume=True, **VKW)
+    assert _files(out, "a") == a_files
+    ref = str(tmp_path / "ref.zarr")
+    geozarr.to_geozarr(ds, ref, **VKW)
+    nlevels = len(zarr.open_group(store, mode="r").attrs["multiscales"]["layout"])
+    for lv in range(nlevels):
+        np.testing.assert_array_equal(_open_level(out, lv)["b"].values, _open_level(ref, lv)["b"].values)
+
+
+def test_a_record_without_variables_stands_for_every_array_of_the_level(tmp_path, dask_client):
+    """A store written before the per-variable records: its record covers every array."""
+    ds = _two_vars()
+    out = str(tmp_path / "out.zarr")
+    geozarr.to_geozarr(ds, out, variables="a", **VKW)
+    store = get_zarr_store(out)
+    nlevels = len(zarr.open_group(store, mode="r").attrs["multiscales"]["layout"])
+    for lv in range(nlevels):   # back to the format without variables
+        g = zarr.open_group(store, path=str(lv), mode="r+", use_consolidated=False)
+        attrs = g.attrs.asdict()
+        rec = attrs.pop(geozarr.WINDOWS_DONE_ATTR, None)
+        if rec and "a" in rec["variables"]:   # level 1 has none: it is complete with level 0
+            e = rec["variables"]["a"]
+            attrs[geozarr.WINDOWS_DONE_ATTR] = {"window_shards": e["window_shards"], "windows": e["windows"]}
+            attrs[geozarr.LEVEL_COMPLETE_ATTR] = e["complete"]
+        g.attrs.put(attrs)
+    assert geozarr._read_window_marker(store, "0", ["a"], require_all=True)[1]
+    a_files = _files(out, "a")
+    time.sleep(0.05)
+    geozarr.to_geozarr(ds, out, variables="b", resume=True, **VKW)
+    assert _files(out, "a") == a_files
+    attrs = zarr.open_group(store, path="0", mode="r", use_consolidated=False).attrs.asdict()
+    assert geozarr.LEVEL_COMPLETE_ATTR not in attrs
+    assert set(attrs[geozarr.WINDOWS_DONE_ATTR]["variables"]) == {"a", "b"}
+    assert geozarr._read_window_marker(store, "0", ["a", "b"], require_all=True)[1]
+
+
+def test_unknown_variables_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match=r"\['c'\] are not in the input; it has \['a', 'b'\]"):
+        geozarr.to_geozarr(_two_vars(), str(tmp_path / "out.zarr"), variables=["a", "c"], **VKW)
+    assert not os.path.exists(tmp_path / "out.zarr")
+
+
+def test_cli_variables_option():
+    from terrazarr.cli import build_parser
+    args = build_parser().parse_args(["--input", "i", "--output", "o", "--variables", "a, b"])
+    assert args.variables == ["a", "b"]
+    assert build_parser().parse_args(["--input", "i", "--output", "o"]).variables is None
+
+
+@pytest.mark.parametrize("dtype,method,nodata", [("float32", "mean", None), ("uint8", "sum", None), ("int8", "min", 0)])
+def test_absent_parent_shards_are_not_read(tmp_path, dask_client, monkeypatch, dtype, method, nodata):
+    """A sparse raster: the shards never written read as the fill value, without a read."""
+    monkeypatch.setattr(geozarr, "MIN_BLOCKS_FROM_STORE", 1)
+    n, shard = 1024, 128
+    rng = np.random.default_rng(2)
+    fill = np.nan if dtype == "float32" else 0
+    data = np.full((2, n, n), fill, dtype=dtype)
+    data[:, 100:300, 600:700] = rng.integers(1, 9, (2, 200, 100)).astype(dtype)   # a few shards hold data
+    ds = xr.Dataset({"v": (("time", "y", "x"), data)},
+                    coords={"time": [0, 1], "y": np.linspace(60, -60, n), "x": np.linspace(-90, 90, n)})
+    ds = ds.rio.write_crs("EPSG:4326").chunk({"time": 1, "y": shard, "x": shard})
+    kw = dict(chunk_size=64, shard_size=shard, method=method, nodata=nodata, window_shards=2, max_retries=1)
+    skipped = []
+    orig = geozarr._parent_shards_absent
+
+    def counting(*a, **k):
+        absent = orig(*a, **k)
+        skipped.append(absent)
+        return absent
+
+    monkeypatch.setattr(geozarr, "_parent_shards_absent", counting)
+    out = str(tmp_path / "skip.zarr")
+    geozarr.to_geozarr(ds, out, **kw)
+    monkeypatch.setattr(geozarr, "SKIP_ABSENT_SHARDS", False)
+    ref = str(tmp_path / "read.zarr")
+    geozarr.to_geozarr(ds, ref, **kw)
+    assert any(skipped) and not all(skipped), "both absent and present parent shards are expected"
+    nlevels = len(zarr.open_group(get_zarr_store(out), mode="r").attrs["multiscales"]["layout"])
+    assert nlevels >= 4
+    for lv in range(nlevels):
+        np.testing.assert_array_equal(_open_level(out, lv)["v"].values, _open_level(ref, lv)["v"].values,
+                                      err_msg=f"level {lv}")
