@@ -71,10 +71,24 @@ def _sizes(text: str) -> int | dict[str, int]:
     return sizes
 
 
+def _names(text: str) -> list[str]:
+    """``a`` or ``a,b``."""
+    names = [n.strip() for n in text.split(",") if n.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError(f"expected NAME or NAME,NAME,..., got {text!r}")
+    return names
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Create GeoZarr dataset from Zarr input.")
     parser.add_argument("--input", required=True, help="Input Zarr path (local or s3://...)")
     parser.add_argument("--output", required=True, help="Output GeoZarr path (local or s3://...)")
+    parser.add_argument(
+        "--variables", type=_names, default=None, metavar="NAME[,NAME...]",
+        help="Data variables to write, at level 0 and every overview level (default all). The other "
+        "variables already in the output are kept, so a pyramid can be built one variable at a "
+        "time, all with the same --method",
+    )
     parser.add_argument(
         "--chunk-size", type=_sizes, default=None, metavar="N|DIM=N,...",
         help="Zarr chunk: N for y and x, or per dim, e.g. y=512,x=512,band=4 (y equal to x). "
@@ -88,7 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--method", default="mean", choices=["mean", "sum", "min", "max", "median", "nearest"],
-        help="Resampling method for pyramid levels",
+        help="Resampling method for pyramid levels, one per pyramid: an output group already "
+        "resampled with another method is an error",
     )
     parser.add_argument("--sharding", action="store_true", default=False, help="Enable zarr sharding")
     parser.add_argument("--nodata", type=float, default=None, help="Nodata value (NaN is always nodata)")
@@ -148,6 +163,7 @@ def main(argv: list[str] | None = None) -> None:
         to_geozarr(
             ds,
             args.output,
+            variables=args.variables,
             chunk_size=chunks,
             shard_size=shards,
             sharding=args.sharding,

@@ -98,9 +98,11 @@ terrazarr --input rgba.zarr --output out.zarr --sharding \
 
 A shard is a multiple of its chunk on every dim, and one shard is one task, so task memory is
 the product of the shard on every dim: `4 × 8192² × 1` byte is 256 MB of uint8 per task, before
-the reduction. Every variable of a group shares the layout; for variables that need different
-chunks, write each to its own group (one `to_geozarr` call per group into the same store), not
-two calls into one group, which rewrite each other's overview levels.
+the reduction. Every variable of a group shares the layout and the resampling method. `--variables a`
+(`variables="a"`) writes one variable at a time: the other variables of the output and their
+progress are kept, so a pyramid can be built in several runs. For variables that need different
+chunks or another method, write each to its own group (one `to_geozarr` call per group into the
+same store).
 
 Local paths and `s3://` URLs work for both input and output. The [API](https://mindearth.github.io/terrazarr/api/) page lists every
 option, the output layout and the conventions the store follows; [examples/](examples/)

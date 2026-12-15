@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `--variables` / `variables=`: write only some data variables, at level 0 and every overview
+  level, keeping the other variables of the output, so a pyramid can be built one variable at a
+  time. The window records of every level are per variable (records of earlier stores are read
+  as covering every array of the level and split on the next write), and a level is created by
+  adding the arrays of the variables written instead of replacing the group.
+- An overview task checks that the parent shards it needs exist on the store before reading
+  them: a region no stored shard covers (ocean, empty land in a sparse raster) is reduced from
+  the fill value without a read or a scan of a block of fill. `TERRAZARR_SKIP_ABSENT_SHARDS=0`
+  turns it off.
+- One resampling method per pyramid: a run with another `--method` than the one recorded on the
+  output group (`multiscales.resampling_method`, or `terrazarr:resampling_method`, recorded
+  before the first write) is rejected before anything is written.
+
 ## [0.2.1] - 2026-11-06
 
 ### Changed
