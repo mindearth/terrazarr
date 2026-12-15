@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
 ### Added
 
 - `--variables` / `variables=`: write only some data variables, at level 0 and every overview
@@ -18,6 +20,14 @@ All notable changes to this project are documented in this file.
 - One resampling method per pyramid: a run with another `--method` than the one recorded on the
   output group (`multiscales.resampling_method`, or `terrazarr:resampling_method`, recorded
   before the first write) is rejected before anything is written.
+
+### Changed
+
+- The window records of a store written by 0.3.0 are per variable, which 0.2.x does not read:
+  a 0.2.x run on such a store takes every level as incomplete and rewrites the overview levels,
+  and level 0 too with `--resume`. Upgrade every writer of a store together.
+- A run whose `--method` differs from the method recorded on the output group now fails, where
+  0.2.x wrote the new method over the old one.
 
 ### Fixed
 
@@ -123,7 +133,8 @@ Initial release.
 - Documentation site with API reference, benchmarks against eopf-geozarr, topozarr and GDAL, and
   a live demo serving a GeoZarr pyramid through TiTiler.
 
-[Unreleased]: https://github.com/mindearth/terrazarr/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/mindearth/terrazarr/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/mindearth/terrazarr/releases/tag/v0.3.0
 [0.2.1]: https://github.com/mindearth/terrazarr/releases/tag/v0.2.1
 [0.2.0]: https://github.com/mindearth/terrazarr/releases/tag/v0.2.0
 [0.1.4]: https://github.com/mindearth/terrazarr/releases/tag/v0.1.4
