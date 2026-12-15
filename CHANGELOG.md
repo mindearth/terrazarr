@@ -19,6 +19,17 @@ All notable changes to this project are documented in this file.
   output group (`multiscales.resampling_method`, or `terrazarr:resampling_method`, recorded
   before the first write) is rejected before anything is written.
 
+### Fixed
+
+- The convention registrations in `zarr_conventions` point to the released tag `v0.1` of
+  multiscales, proj and spatial (`zarr-conventions/proj`, not `geo-proj`) instead of a `v1` tag
+  that does not exist, so the metadata validates against the published schemas.
+- `spatial:transform` is no longer written on the pyramid group, where the spatial convention
+  forbids it next to a multiscales layout; it stays on every layout entry, and a rerun removes it
+  from a store written before.
+- Every level group declares the proj and spatial conventions for its own arrays, with the CRS
+  and the transform, shape and bbox of the level.
+
 ## [0.2.1] - 2026-11-06
 
 ### Changed

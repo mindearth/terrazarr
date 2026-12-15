@@ -52,9 +52,15 @@ carries their attributes:
 
 | convention | version | attributes written |
 |---|---|---|
-| multiscales | v1 | `multiscales.layout`: one entry per level with `asset`, `transform` (scale and translation relative to level 0), `spatial:shape`, `spatial:transform`, `spatial:bbox`; `resampling_method` |
-| proj | v1 | `proj:code`, `proj:wkt2` |
-| spatial | v1 | `spatial:dimensions`, `spatial:bbox`, `spatial:transform`, `spatial:registration` (`pixel`) |
+| multiscales | v0.1 | `multiscales.layout`: one entry per level with `asset` (the level group), `derived_from` (the level above), `transform` (scale `[2, 2]` and translation `[0, 0]` relative to `derived_from`), `spatial:shape`, `spatial:transform`, `spatial:bbox`; `resampling_method` |
+| proj | v0.1 | `proj:code`, `proj:wkt2` |
+| spatial | v0.1 | `spatial:dimensions`, `spatial:bbox`, `spatial:registration` (`pixel`); the transform and shape of each level are on its layout entry, since the convention forbids them on a group with a layout |
+
+`proj` and `spatial` apply to the arrays directly under the group that declares them, so every
+level group declares both again for its own arrays, with `proj:code`, `proj:wkt2`,
+`spatial:dimensions`, `spatial:bbox`, `spatial:transform`, `spatial:shape` and
+`spatial:registration`. The layout references level groups, so a level can hold several
+variables; a client that expects one array per level reads `asset` + `/` + the variable name.
 
 The pyramid group also carries a native-CRS tile matrix set and tile matrix limits
 (`tile_matrix_set`, `tile_matrix_limits`, at the top level and inside `multiscales`) in the form

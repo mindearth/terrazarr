@@ -79,6 +79,35 @@ def test_pipeline_2d_levels_and_georeferencing(tmp_path, dask_client):
     np.testing.assert_array_equal(l1, ref)
 
 
+def test_metadata_follows_the_v0_1_conventions(tmp_path, dask_client):
+    inp = make_input(tmp_path / "in.zarr", shape=(512, 512), input_chunk=256)
+    out = str(tmp_path / "out.zarr")
+    _run(inp, out, shard_size=128, chunk_size=64, method="mean")
+
+    root = zarr.open_group(get_zarr_store(out), mode="r", use_consolidated=False)
+    for c in root.attrs["zarr_conventions"]:
+        assert f"zarr-conventions/{c['name']}/refs/tags/v0.1/schema.json" in c["schema_url"]
+        assert f"zarr-conventions/{c['name']}/blob/v0.1/README.md" in c["spec_url"]
+    assert "spatial:transform" not in root.attrs and "spatial:shape" not in root.attrs, (
+        "spatial: MUST NOT put a transform or shape on a group with a multiscales layout"
+    )
+    for e in root.attrs["multiscales"]["layout"]:
+        level = root[e["asset"]].attrs
+        assert [c["name"] for c in level["zarr_conventions"]] == ["proj", "spatial"]
+        assert level["proj:code"] == root.attrs["proj:code"]
+        for key in ("spatial:transform", "spatial:shape", "spatial:bbox"):
+            assert level[key] == e[key], "every level declares proj and spatial for its own arrays"
+        assert level["spatial:dimensions"] == ["y", "x"]
+
+    consolidated = zarr.open_group(get_zarr_store(out), mode="r").metadata.consolidated_metadata
+    assert consolidated.metadata["1"].attributes["spatial:shape"] == [256, 256]
+
+    # A store written with the transform on the pyramid group loses it on the next run.
+    zarr.open_group(get_zarr_store(out), mode="r+").attrs["spatial:transform"] = [1, 0, 0, 0, -1, 0]
+    _run(inp, out, shard_size=128, chunk_size=64, method="mean")
+    assert "spatial:transform" not in zarr.open_group(get_zarr_store(out), mode="r", use_consolidated=False).attrs
+
+
 def test_pipeline_3d_sharded(tmp_path, dask_client):
     inp = make_input(tmp_path / "in3.zarr", shape=(3, 512, 512), input_chunk=256)
     out = str(tmp_path / "out3.zarr")

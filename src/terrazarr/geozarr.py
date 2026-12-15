@@ -56,30 +56,34 @@ from terrazarr.types import (
     XarrayEncodingJSON,
 )
 
-# Official GeoZarr convention registrations (https://geozarr.org/conventions.html)
+# Official GeoZarr convention registrations (https://geozarr.org/conventions.html), at the
+# released tag v0.1 of each convention.
 GEOZARR_CONVENTIONS: list[dict[str, str]] = [
     {
-        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/multiscales/refs/tags/v1/schema.json",
-        "spec_url": "https://github.com/zarr-conventions/multiscales/blob/v1/README.md",
+        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/multiscales/refs/tags/v0.1/schema.json",
+        "spec_url": "https://github.com/zarr-conventions/multiscales/blob/v0.1/README.md",
         "uuid": "d35379db-88df-4056-af3a-620245f8e347",
         "name": "multiscales",
         "description": "Multiscale layout of zarr datasets",
     },
     {
-        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/geo-proj/refs/tags/v1/schema.json",
-        "spec_url": "https://github.com/zarr-conventions/geo-proj/blob/v1/README.md",
+        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/proj/refs/tags/v0.1/schema.json",
+        "spec_url": "https://github.com/zarr-conventions/proj/blob/v0.1/README.md",
         "uuid": "f17cb550-5864-4468-aeb7-f3180cfb622f",
         "name": "proj",
         "description": "Coordinate reference system information for geospatial data",
     },
     {
-        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/spatial/refs/tags/v1/schema.json",
-        "spec_url": "https://github.com/zarr-conventions/spatial/blob/v1/README.md",
+        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/spatial/refs/tags/v0.1/schema.json",
+        "spec_url": "https://github.com/zarr-conventions/spatial/blob/v0.1/README.md",
         "uuid": "689b58e2-cf7b-45e0-9fff-9cfc0883d6b4",
         "name": "spatial",
         "description": "Spatial coordinate information",
     },
 ]
+# proj and spatial apply to the arrays directly under the group that declares them, so every
+# level group declares them again for its own arrays.
+LEVEL_CONVENTIONS = [c for c in GEOZARR_CONVENTIONS if c["name"] in ("proj", "spatial")]
 
 SPATIAL_DIMS = ("y", "x")
 
@@ -1632,11 +1636,11 @@ def create_geozarr_compliant_multiscales(
     if native_crs:
         proj_attrs["proj:wkt2"] = native_crs.to_wkt()
 
-    # spatial: convention attributes at group level (overview-0 transform as baseline)
+    # spatial: convention attributes at group level. spatial:transform and spatial:shape MUST NOT
+    # be on a group with a multiscales layout: they are on every layout entry instead.
     spatial_attrs: dict[str, Any] = {
         "spatial:dimensions": ["y", "x"],
         "spatial:bbox": [left, bottom, right, top],
-        "spatial:transform": [native_px_w, 0.0, left, 0.0, -native_px_h, top],
         "spatial:registration": "pixel",
     }
 
@@ -1660,6 +1664,10 @@ def create_geozarr_compliant_multiscales(
         store, path=_group_or_none(group_path), mode="r+", zarr_format=3, use_consolidated=False
     )
     zarr_group.attrs.update(group_attrs)
+    # A store written before spatial:transform left the pyramid group.
+    for key in ("spatial:transform", "spatial:shape"):
+        if key in zarr_group.attrs:
+            del zarr_group.attrs[key]
     print(f"Added GeoZarr-spec compliant multiscales metadata to {group_name}")
 
     # Create overview levels as children groups
@@ -1799,6 +1807,8 @@ def create_geozarr_compliant_multiscales(
             previous_level_ds = _normalize_north_up(previous_level_ds)
             previous_level_path = level_path
 
+    _write_level_conventions(store, group_path, layout, proj_attrs)
+
     print(
         f"\n✅ Created {len(overview_levels)} GeoZarr-compliant overview levels using pyramid approach"
     )
@@ -1810,6 +1820,35 @@ def create_geozarr_compliant_multiscales(
         "tile_matrix_set": tile_matrix_set,
         "tile_matrix_limits": tile_matrix_limits,
     }
+
+
+def _write_level_conventions(
+    store: StoreLike, group_path: str, layout: list[dict[str, Any]], proj_attrs: dict[str, Any]
+) -> None:
+    """Declare proj and spatial on every level group, for the arrays directly under it.
+
+    Written once every level exists, so that no later write of a level replaces them; the
+    parent group is consolidated afterwards.
+    """
+    for entry in layout:
+        level = zarr.open_group(
+            store,
+            path=_join_path(group_path, entry["asset"]),
+            mode="r+",
+            zarr_format=3,
+            use_consolidated=False,
+        )
+        level.attrs.update(
+            {
+                "zarr_conventions": LEVEL_CONVENTIONS,
+                **proj_attrs,
+                "spatial:dimensions": list(SPATIAL_DIMS),
+                "spatial:bbox": entry["spatial:bbox"],
+                "spatial:transform": entry["spatial:transform"],
+                "spatial:shape": entry["spatial:shape"],
+                "spatial:registration": "pixel",
+            }
+        )
 
 
 def _level_pixel_size(native_px: tuple[float, float], level: int) -> tuple[float, float]:
