@@ -737,6 +737,11 @@ def test_an_interrupted_variable_resumes_without_touching_the_others(tmp_path, d
     store = get_zarr_store(out)
     assert geozarr._read_window_marker(store, "3", ["a"])[1], "a's record at level 3 was lost"
     assert not geozarr._read_window_marker(store, "3", ["b"])[1]
+    root = zarr.open_group(store, mode="r", use_consolidated=False)
+    for lv in ("0", "1", "2"):
+        assert "b" in root[lv] and root[lv].attrs.get("spatial:shape"), (
+            f"adding b to level {lv} dropped its proj and spatial attributes"
+        )
     monkeypatch.setattr(geozarr, "_compute_windows", orig)
     time.sleep(0.05)
     geozarr.to_geozarr(ds, out, variables="b", resume=True, **VKW)

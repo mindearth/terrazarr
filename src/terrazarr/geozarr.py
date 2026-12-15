@@ -696,10 +696,14 @@ def _write_window_marker(
     )
 
 
+KEPT_ATTR_PREFIXES = ("terrazarr:", "proj:", "spatial:", "zarr_conventions")
+
+
 class _keep_terrazarr_attrs:
     """
-    Keep the ``terrazarr:`` attributes of a group across an xarray write, which replaces the
-    attributes of the group it writes to (and would drop the other variables' records).
+    Keep the ``terrazarr:`` attributes and the proj and spatial conventions of a group across an
+    xarray write, which replaces the attributes of the group it writes to (and would drop the
+    other variables' records and the georeferencing of the level).
     """
 
     def __init__(self, store: StoreLike, group_path: str):
@@ -708,7 +712,7 @@ class _keep_terrazarr_attrs:
     def __enter__(self) -> None:
         if _node_exists(self.store, self.path):
             attrs = zarr.open_group(self.store, path=_group_or_none(self.path), mode="r", use_consolidated=False).attrs
-            self.saved = {k: v for k, v in attrs.asdict().items() if k.startswith("terrazarr:")}
+            self.saved = {k: v for k, v in attrs.asdict().items() if k.startswith(KEPT_ATTR_PREFIXES)}
 
     def __exit__(self, *exc: Any) -> None:
         if self.saved and _node_exists(self.store, self.path):
