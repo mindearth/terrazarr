@@ -21,7 +21,7 @@ jobs:
       - run: |
           uv venv --clear .venv && uv pip install --python .venv/bin/python --group docs -e .
           .venv/bin/mkdocs build --strict
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site/
 
